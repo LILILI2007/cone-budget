@@ -1,0 +1,127 @@
+"""Estimate logical Git blob bytes selected by sparse checkout cone mode."""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def git(repo, *args, data=None):
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
+               GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+    proc = subprocess.run(["git", "-C", repo, *args], input=data, capture_output=True, env=env)
+    if proc.returncode or proc.stderr:
+        raise ValueError(proc.stderr.decode("utf-8", "replace").strip() or "Git failed")
+    return proc.stdout
+
+
+def directory(value):
+    name = value.removesuffix("/")
+    if (any(c in name for c in '\\\r\n\0*?[]"') or name.startswith(("!", "#", "-"))
+            or any(not part or part in (".", "..") or part != part.strip()
+                   for part in name.split("/"))):
+        raise ValueError(f"Expected a literal root-relative directory: {value}")
+    return name
+
+
+def inventory(repo, rev):
+    tree = git(repo, "rev-parse", "--verify", "--end-of-options", rev + "^{tree}").strip().decode("ascii")
+    dirs = set()
+    files = {}
+    for row in git(repo, "ls-tree", "--full-tree", "-rltz", tree).split(b"\0"):
+        if not row:
+            continue
+        meta, raw = row.split(b"\t", 1)
+        mode, kind, _, size = meta.split()
+        name = raw.decode("utf-8")
+        if kind == b"tree":
+            dirs.add(name)
+        elif mode == b"160000":
+            files[name] = None
+        elif kind == b"blob" and size.isdigit():
+            files[name] = int(size)
+        else:
+            raise ValueError("Incomplete tree or unavailable blob size")
+    return tree, dirs, files
+
+
+def selected_paths(repo, names, files):
+    with tempfile.TemporaryDirectory() as tmp:
+        rules = Path(tmp).resolve() / "rules"
+        rules.write_bytes(("\n".join(names) + "\n").encode())
+        raw = git(repo, "sparse-checkout", "check-rules", "--cone",
+                  "--rules-file", str(rules), "-z",
+                  data=b"".join(path.encode() + b"\0" for path in files))
+    selected = {p.decode() for p in raw.split(b"\0") if p}
+    if not selected <= files.keys():
+        raise ValueError("Unexpected Git path")
+    return selected
+
+
+def estimate(repo, rev, directories, largest=10, limit=None):
+    names = sorted(set(map(directory, directories)))
+    if not names or largest < 0 or (limit is not None and limit < 0):
+        raise ValueError("Supply directories and nonnegative limits")
+    tree, dirs, files = inventory(repo, rev)
+    missing = set(names) - dirs
+    if missing:
+        raise ValueError("Directory absent from the selected tree: " + min(missing))
+    selected = selected_paths(repo, names, files)
+    prefixes = tuple(name + "/" for name in names)
+    implicit = []
+    selected_bytes = 0
+    gitlinks = []
+    for path in selected:
+        size = files[path]
+        if size is None:
+            gitlinks.append(path)
+        else:
+            selected_bytes += size
+            if not path.startswith(prefixes):
+                implicit.append(dict(path=path, bytes=size))
+    implicit.sort(key=lambda row: (-row["bytes"], row["path"]))
+    extra = sum(row["bytes"] for row in implicit)
+    total = sum(size for size in files.values() if size is not None)
+    return dict(tree=tree, directories=names, full_bytes=total,
+                selected_bytes=selected_bytes, omitted_bytes=total - selected_bytes,
+                selected_blobs=len(selected) - len(gitlinks), gitlinks=sorted(gitlinks),
+                requested_bytes=selected_bytes - extra, implicit_bytes=extra,
+                implicit_count=len(implicit), largest_implicit=implicit[:largest],
+                limit=limit, over_limit=limit is not None and selected_bytes > limit)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directories", nargs="+", help="literal directory relative to the Git tree root")
+    parser.add_argument("-C", default=".", help="directory inside the repository")
+    parser.add_argument("--rev", default="HEAD", help="commit or tree (default HEAD)")
+    parser.add_argument("--limit", type=int, metavar="BYTES", help="exit 1 if selection exceeds this size")
+    parser.add_argument("--largest", type=int, default=10, metavar="N", help="show N largest implicit paths")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    try:
+        row = estimate(args.C, args.rev, args.directories, args.largest, args.limit)
+    except (ValueError, OSError, OverflowError) as exc:
+        print(ascii(str(exc)), file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(row, indent=2))
+    else:
+        print("Logical bytes   Full:", row["full_bytes"], " Selected:", row["selected_bytes"],
+              " Omitted:", row["omitted_bytes"])
+        print("Requested:", row["requested_bytes"], " Implicit:", row["implicit_bytes"],
+              "in", row["implicit_count"], "paths")
+        for item in row["largest_implicit"]:
+            print(f'{item["bytes"]:14}', ascii(item["path"]))
+        for name in row["gitlinks"]:
+            print("Submodule contents excluded:", ascii(name))
+        if args.limit is not None:
+            print("Limit:", args.limit, "exceeded" if row["over_limit"] else "met")
+    return int(row["over_limit"])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

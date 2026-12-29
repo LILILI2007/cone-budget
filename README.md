@@ -1,0 +1,70 @@
+# Cone Budget
+
+Before running `git sparse-checkout set --cone`, see which files will come
+along for the ride. Git includes files at the root and in parent directories
+of your requested folders. A large binary beside a folder can dominate a
+small checkout. Cone Budget asks Git to match the paths, adds up the
+committed blob sizes, and ranks the largest unexpected files.
+
+## Install and run
+
+Use Python 3.9+ and a recent Git with
+[`sparse-checkout check-rules --rules-file`](https://git-scm.com/docs/git-sparse-checkout)
+on PATH (tested with Git for Windows 2.54.0). No Python dependencies.
+Download and extract the source ZIP or run:
+
+```sh
+git clone https://github.com/LILILI2007/cone-budget.git
+cd cone-budget
+python cone_budget.py --help
+python -m unittest -q
+```
+
+From the extracted project, point the script at a trusted, complete Git
+repository. For example, given a repository with a committed game/src folder:
+
+```sh
+python cone_budget.py -C ../my-game game/src --limit 1000000
+python cone_budget.py -C ../my-game --rev HEAD --json --largest 5 game/src docs
+```
+
+Example for a tree with 500 bytes below game/src, a 900000-byte bundle.zip,
+a 1500000-byte game/scene.data, and 2200500 bytes in other directories:
+
+```text
+Logical bytes   Full: 4601000  Selected: 2400500  Omitted: 2200500
+Requested: 500  Implicit: 2400000 in 2 paths
+       1500000 'game/scene.data'
+        900000 'bundle.zip'
+Limit: 1000000 exceeded
+```
+
+* Exit 0 for success within budget (including equality), 1 when selected
+  bytes exceed the limit, 2 on input or Git errors. No limit by default.
+* Supply one or more literal, case-exact, root-relative directories.
+  Use forward slashes, including on Windows. A trailing slash is optional.
+  Patterns, dot components, surrounding whitespace, leading !/#/- and some
+  special characters are rejected. Paths in the tree must be UTF-8.
+* `--rev` defaults to HEAD. Bare repositories work too. The script reads
+  the tree and writes rules in a temporary directory. It does not apply
+  the rules or modify your index. Staged, dirty and untracked files do
+  not affect the estimate.
+* JSON includes the tree ID, normalized directories, selected blob count,
+  byte totals, implicit count, largest implicit paths, selected gitlinks,
+  limit and over_limit. Overlapping directories count each path once.
+  Implicit means selected outside the exact directory prefixes. Ties sort
+  by path. `--largest 0` suppresses the list without changing totals.
+
+## Limits
+
+Measures logical bytes by path, including duplicate blobs and symlink
+target text. Gitlinks are listed separately and submodule contents are
+excluded. LFS pointers count at pointer size. Filters, line endings, disk
+allocation, transfer compression and the Git database can change actual
+storage or download size. The tool scans the entire tree in memory and
+needs local blob sizes. It requests no lazy fetching and treats Git stderr
+(including warnings) as an error. Use a complete local clone.
+The estimate assumes the same case settings and clean cone-mode checkout,
+without additional paths retained by local changes or conflicts.
+
+MIT licensed. See [LICENSE](LICENSE).
