@@ -48,17 +48,27 @@ def inventory(repo, rev):
     return tree, dirs, files
 
 
-def selected_paths(repo, names, files):
-    with tempfile.TemporaryDirectory() as tmp:
-        rules = Path(tmp).resolve() / "rules"
-        rules.write_bytes(("\n".join(names) + "\n").encode())
-        raw = git(repo, "sparse-checkout", "check-rules", "--cone",
-                  "--rules-file", str(rules), "-z",
-                  data=b"".join(path.encode() + b"\0" for path in files))
+def match(repo, files, *args):
+    raw = git(repo, "sparse-checkout", "check-rules", *args, "-z",
+              data=b"".join(path.encode() + b"\0" for path in files))
     selected = {p.decode() for p in raw.split(b"\0") if p}
     if not selected <= files.keys():
         raise ValueError("Unexpected Git path")
     return selected
+
+
+def current_paths(repo, files):
+    for key in ("core.sparseCheckout", "core.sparseCheckoutCone"):
+        if git(repo, "config", "--bool", "--default", "false", key).strip() != b"true":
+            raise ValueError("--add-to-current requires active cone-mode sparse checkout")
+    return match(repo, files)
+
+
+def selected_paths(repo, names, files):
+    with tempfile.TemporaryDirectory() as tmp:
+        rules = Path(tmp).resolve() / "rules"
+        rules.write_bytes(("\n".join(names) + "\n").encode())
+        return match(repo, files, "--cone", "--rules-file", str(rules))
 
 
 def expand(repo, tree, files, selected):
@@ -95,15 +105,22 @@ def expand(repo, tree, files, selected):
                 unique_lfs_objects=len(chosen))
 
 
-def estimate(repo, rev, directories, largest=10, limit=None, expand_lfs=False):
+def estimate(repo, rev, directories, largest=10, limit=None, expand_lfs=False,
+             add_to_current=False, max_added=None):
     names = sorted(set(map(directory, directories)))
     if not names or largest < 0 or (limit is not None and limit < 0):
         raise ValueError("Supply directories and nonnegative limits")
+    if max_added is not None and (not add_to_current or max_added < 0):
+        raise ValueError("--max-added requires --add-to-current and a nonnegative value")
     tree, dirs, files = inventory(repo, rev)
     missing = set(names) - dirs
     if missing:
         raise ValueError("Directory absent from the selected tree: " + min(missing))
     selected = selected_paths(repo, names, files)
+    if add_to_current:
+        current = current_paths(repo, files)
+        added = selected - current
+        selected |= current
     projection = expand(repo, tree, files, selected) if expand_lfs else {}
     prefixes = tuple(name + "/" for name in names)
     implicit = []
@@ -119,13 +136,25 @@ def estimate(repo, rev, directories, largest=10, limit=None, expand_lfs=False):
                 implicit.append(dict(path=path, bytes=size))
     implicit.sort(key=lambda row: (-row["bytes"], row["path"]))
     extra = sum(row["bytes"] for row in implicit)
+    exceeded = limit is not None and selected_bytes > limit
+    if add_to_current:
+        previous = sum(files[p] for p in current if files[p] is not None)
+        delta = selected_bytes - previous
+        over_added = max_added is not None and delta > max_added
+        projection.update(current_bytes=previous, added_bytes=delta,
+                          added_blobs=sum(files[p] is not None for p in added),
+                          added_gitlinks=sorted(p for p in added if files[p] is None),
+                          max_added=max_added, over_added=over_added,
+                          largest_added=[dict(path=p, bytes=files[p]) for p in sorted(
+                              (p for p in added if files[p] is not None),
+                              key=lambda p: (-files[p], p))[:largest]])
     total = sum(size for size in files.values() if size is not None)
     return dict(**projection, tree=tree, directories=names, full_bytes=total,
                 selected_bytes=selected_bytes, omitted_bytes=total - selected_bytes,
                 selected_blobs=len(selected) - len(gitlinks), gitlinks=sorted(gitlinks),
                 requested_bytes=selected_bytes - extra, implicit_bytes=extra,
                 implicit_count=len(implicit), largest_implicit=implicit[:largest],
-                limit=limit, over_limit=limit is not None and selected_bytes > limit)
+                limit=limit, over_limit=exceeded)
 
 
 def main():
@@ -138,9 +167,14 @@ def main():
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--expand-lfs", action="store_true",
                         help="budget using declared LFS payload sizes (requires git-lfs)")
+    parser.add_argument("--add-to-current", action="store_true",
+                        help="include paths selected by the current cone rules and report growth")
+    parser.add_argument("--max-added", type=int, metavar="BYTES",
+                        help="with --add-to-current, exit 1 if growth exceeds this budget")
     args = parser.parse_args()
     try:
-        row = estimate(args.C, args.rev, args.directories, args.largest, args.limit, args.expand_lfs)
+        row = estimate(args.C, args.rev, args.directories, args.largest, args.limit, args.expand_lfs,
+                       args.add_to_current, args.max_added)
     except (ValueError, OSError, OverflowError) as exc:
         print(ascii(str(exc)), file=sys.stderr)
         return 2
@@ -157,11 +191,18 @@ def main():
               "in", row["implicit_count"], "paths")
         for item in row["largest_implicit"]:
             print(f'{item["bytes"]:14}', ascii(item["path"]))
+        if args.add_to_current:
+            print("Current:", row["current_bytes"], " Added:", row["added_bytes"],
+                  "in", row["added_blobs"], "blobs")
+            for item in row["largest_added"]:
+                print("Added", item["bytes"], ascii(item["path"]))
+            if args.max_added is not None:
+                print("Growth limit:", args.max_added, "exceeded" if row["over_added"] else "met")
         for name in row["gitlinks"]:
             print("Submodule contents excluded:", ascii(name))
         if args.limit is not None:
             print("Limit:", args.limit, "exceeded" if row["over_limit"] else "met")
-    return int(row["over_limit"])
+    return int(row["over_limit"] or row.get("over_added", False))
 
 
 if __name__ == "__main__":

@@ -174,3 +174,52 @@ class Projection(unittest.TestCase):
             r = cb.estimate(".", "HEAD", ["p"], limit=150, expand_lfs=True)
             self.assertTrue(r["over_limit"])
             self.assertEqual(r["largest_implicit"], [{"path": "a", "bytes": 200}])
+
+
+class Growth(unittest.TestCase):
+    def plan(self, current, **kwargs):
+        with patch.object(cb, "inventory", return_value=(
+                "tree", {"p"}, {"a": 8, "b": 8, "p/f": 9, "p/mod": None, "x/y": 100})), \
+                patch.object(cb, "selected_paths", return_value={"a", "b", "p/f", "p/mod"}), \
+                patch.object(cb, "current_paths", return_value=current):
+            return cb.estimate(".", "HEAD", ["p"], add_to_current=True, **kwargs)
+
+    def test_union(self):
+        r = self.plan({"a", "b", "x/y"}, max_added=9, limit=120)
+        self.assertEqual(r["current_bytes"], 116)
+        self.assertEqual(r["added_bytes"], 9)
+        self.assertEqual(r["selected_bytes"], 125)
+        self.assertEqual(r["added_gitlinks"], ["p/mod"])
+        self.assertTrue(r["over_limit"])
+        self.assertFalse(r["over_added"])
+
+    def test_no_change(self):
+        r = self.plan({"a", "b", "p/f", "p/mod"}, max_added=0)
+        self.assertEqual(r["added_bytes"], 0)
+        self.assertFalse(r["over_added"])
+        self.assertEqual(r["added_gitlinks"], [])
+
+    def test_added_limit(self):
+        r = self.plan({"a"}, largest=1, max_added=16)
+        self.assertTrue(r["over_added"])
+        self.assertFalse(r["over_limit"])
+        self.assertEqual(r["added_blobs"], 2)
+        self.assertEqual(r["largest_added"], [{"path": "p/f", "bytes": 9}])
+
+    def test_bad_options(self):
+        with self.assertRaises(ValueError):
+            cb.estimate(".", "HEAD", ["p"], max_added=8)
+        with self.assertRaises(ValueError):
+            self.plan(set(), max_added=-1)
+
+    def test_noncone(self):
+        with patch.object(cb, "git", side_effect=[b"true", b"false"]):
+            with self.assertRaises(ValueError):
+                cb.current_paths(".", {})
+
+    def test_lfs_growth(self):
+        item = dict(name="p/f", size=500, oid_type="sha256", oid="a" * 64)
+        with patch.object(cb, "git", return_value=json.dumps({"files": [item]}).encode()):
+            r = self.plan({"a", "b"}, expand_lfs=True)
+            self.assertEqual(r["added_bytes"], 500)
+            self.assertEqual(r["selected_bytes"], 516)

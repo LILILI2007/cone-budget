@@ -89,3 +89,26 @@ ordinary files), `selected_lfs_paths`, `unique_lfs_objects` and
 add 2 GB to the projected checkout but only 1 GB to the unique payload
 total. Local cache hits can reduce transfers further. If your LFS tool
 cannot enumerate the tree, the command exits 2.
+
+## Budget a sparse-checkout add
+
+In a repository with an active cone-mode sparse checkout, preview adding
+a directory without applying it:
+
+```sh
+python cone_budget.py -C ../my-game --add-to-current game/assets --max-added 500000 --limit 5000000
+```
+
+Git matches both the current worktree's sparse rules and your new
+directories against the same tree (`--rev` or HEAD). The union drives
+the total budget. Shared parent files and overlapping folders count once.
+`requested_bytes` covers the supplied directories, including files already
+selected. `implicit_bytes` includes everything else in the union, including
+previously selected directories outside those prefixes.
+
+Check `current_bytes`, `added_bytes`, `added_blobs`, `added_gitlinks` and
+`largest_added` for the incremental cost. Both lists respect `--largest`.
+`--expand-lfs` also applies to the baseline and growth. Unique payload
+totals cover the union. Exit 1 if either `over_limit` or `over_added` is
+true. `--max-added` needs `--add-to-current`. This compares rule sets,
+ignoring actual filesystem contents and any paths kept by local changes.
