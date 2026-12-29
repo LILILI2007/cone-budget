@@ -68,3 +68,24 @@ The estimate assumes the same case settings and clean cone-mode checkout,
 without additional paths retained by local changes or conflicts.
 
 MIT licensed. See [LICENSE](LICENSE).
+
+## Project expanded LFS files
+
+With Git LFS installed (tested with 3.7.1), run:
+
+```sh
+python cone_budget.py -C ../my-game --expand-lfs --limit 1000000000 game/src
+```
+
+This uses `git lfs ls-files --json` at the same tree with empty include
+and exclude filters. It assumes every reported pointer expands to its
+declared size, even if local smudge settings would skip some. The byte
+limit, totals and ranked paths all use this projection. The script does
+not request a fetch, verify object availability or measure network traffic.
+
+JSON adds `selected_pointer_mode_bytes` (the original selection including
+ordinary files), `selected_lfs_paths`, `unique_lfs_objects` and
+`unique_lfs_bytes`. For example, two paths with the same 1 GB payload
+add 2 GB to the projected checkout but only 1 GB to the unique payload
+total. Local cache hits can reduce transfers further. If your LFS tool
+cannot enumerate the tree, the command exits 2.

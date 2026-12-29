@@ -127,3 +127,50 @@ class Budget(unittest.TestCase):
     def test_nonrepo(self):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
             cb.estimate(tmp, "HEAD", ["p"])
+
+
+class Projection(unittest.TestCase):
+    def project(self, entries):
+        with patch.object(cb, "git", return_value=json.dumps({"files": entries}).encode()):
+            files = {"a": 120, "b": 120, "c": 130, "mod": None}
+            r = cb.expand(".", "tree", files, {"a", "b", "mod"})
+            return r, files
+
+    def item(self, name, size=200, oid="a"):
+        return dict(name=name, size=size, oid_type="sha256", oid=oid * 64)
+
+    def test_repeated_payload(self):
+        r, files = self.project([self.item("a"), self.item("b"), self.item("c", 300, "b")])
+        self.assertEqual(files["c"], 300)
+        self.assertEqual(r["unique_lfs_bytes"], 200)
+        self.assertEqual(r["selected_pointer_mode_bytes"], 240)
+        self.assertEqual(r["selected_lfs_paths"], 2)
+
+    def test_empty(self):
+        for value in (None, []):
+            self.assertEqual(self.project(value)[0]["unique_lfs_objects"], 0)
+
+    def test_bad_inventory(self):
+        for value in ({}, [None], [{}], [self.item("missing")], [self.item("mod")],
+                      [self.item("a", -1)], [self.item("a", True)], [self.item("a", oid="x")]):
+            with self.assertRaises(ValueError):
+                self.project(value)
+
+    def test_conflict(self):
+        for other in (self.item("a"), self.item("b", 400)):
+            with self.assertRaises(ValueError):
+                self.project([self.item("a"), other])
+
+    def test_bad_response(self):
+        for value in (b"{}", b"[]", b"invalid"):
+            with patch.object(cb, "git", return_value=value), self.assertRaises(ValueError):
+                cb.expand(".", "tree", {}, set())
+
+    def test_limit_and_order(self):
+        data = json.dumps({"files": [self.item("a")]}).encode()
+        with patch.object(cb, "git", return_value=data), \
+                patch.object(cb, "inventory", return_value=("tree", {"p"}, {"a": 120, "p/x": 1})), \
+                patch.object(cb, "selected_paths", return_value={"a", "p/x"}):
+            r = cb.estimate(".", "HEAD", ["p"], limit=150, expand_lfs=True)
+            self.assertTrue(r["over_limit"])
+            self.assertEqual(r["largest_implicit"], [{"path": "a", "bytes": 200}])

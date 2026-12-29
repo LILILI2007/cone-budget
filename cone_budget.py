@@ -61,7 +61,41 @@ def selected_paths(repo, names, files):
     return selected
 
 
-def estimate(repo, rev, directories, largest=10, limit=None):
+def expand(repo, tree, files, selected):
+    raw = git(repo, "lfs", "ls-files", "--json", "--include=", "--exclude=", tree)
+    obj = json.loads(raw)
+    if not isinstance(obj, dict) or "files" not in obj:
+        raise ValueError("Expected git lfs ls-files JSON")
+    entries = obj["files"]
+    if entries is None:
+        entries = []
+    if not isinstance(entries, list):
+        raise ValueError("Expected an LFS file list")
+    sizes = {}
+    payloads = {}
+    chosen = set()
+    for item in entries:
+        if not isinstance(item, dict):
+            raise ValueError("Expected an LFS file record")
+        path, oid, size = (item.get(k) for k in ("name", "oid", "size"))
+        if (not isinstance(path, str) or files.get(path) is None or path in sizes
+                or type(size) is not int or size < 0 or not isinstance(oid, str)
+                or len(oid) != 64 or any(c not in "0123456789abcdef" for c in oid)
+                or item.get("oid_type") != "sha256" or payloads.get(oid, size) != size):
+            raise ValueError("Inconsistent LFS inventory")
+        sizes[path] = size
+        payloads[oid] = size
+        if path in selected:
+            chosen.add(oid)
+    original = sum(files[p] for p in selected if files[p] is not None)
+    files.update(sizes)
+    return dict(selected_pointer_mode_bytes=original,
+                selected_lfs_paths=len(selected.intersection(sizes)),
+                unique_lfs_bytes=sum(payloads[oid] for oid in chosen),
+                unique_lfs_objects=len(chosen))
+
+
+def estimate(repo, rev, directories, largest=10, limit=None, expand_lfs=False):
     names = sorted(set(map(directory, directories)))
     if not names or largest < 0 or (limit is not None and limit < 0):
         raise ValueError("Supply directories and nonnegative limits")
@@ -70,6 +104,7 @@ def estimate(repo, rev, directories, largest=10, limit=None):
     if missing:
         raise ValueError("Directory absent from the selected tree: " + min(missing))
     selected = selected_paths(repo, names, files)
+    projection = expand(repo, tree, files, selected) if expand_lfs else {}
     prefixes = tuple(name + "/" for name in names)
     implicit = []
     selected_bytes = 0
@@ -85,7 +120,7 @@ def estimate(repo, rev, directories, largest=10, limit=None):
     implicit.sort(key=lambda row: (-row["bytes"], row["path"]))
     extra = sum(row["bytes"] for row in implicit)
     total = sum(size for size in files.values() if size is not None)
-    return dict(tree=tree, directories=names, full_bytes=total,
+    return dict(**projection, tree=tree, directories=names, full_bytes=total,
                 selected_bytes=selected_bytes, omitted_bytes=total - selected_bytes,
                 selected_blobs=len(selected) - len(gitlinks), gitlinks=sorted(gitlinks),
                 requested_bytes=selected_bytes - extra, implicit_bytes=extra,
@@ -101,15 +136,21 @@ def main():
     parser.add_argument("--limit", type=int, metavar="BYTES", help="exit 1 if selection exceeds this size")
     parser.add_argument("--largest", type=int, default=10, metavar="N", help="show N largest implicit paths")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--expand-lfs", action="store_true",
+                        help="budget using declared LFS payload sizes (requires git-lfs)")
     args = parser.parse_args()
     try:
-        row = estimate(args.C, args.rev, args.directories, args.largest, args.limit)
+        row = estimate(args.C, args.rev, args.directories, args.largest, args.limit, args.expand_lfs)
     except (ValueError, OSError, OverflowError) as exc:
         print(ascii(str(exc)), file=sys.stderr)
         return 2
     if args.json:
         print(json.dumps(row, indent=2))
     else:
+        if args.expand_lfs:
+            print("LFS projection. Selected before expansion:", row["selected_pointer_mode_bytes"])
+            print("LFS paths:", row["selected_lfs_paths"], " Unique objects:",
+                  row["unique_lfs_objects"], " Unique payload bytes:", row["unique_lfs_bytes"])
         print("Logical bytes   Full:", row["full_bytes"], " Selected:", row["selected_bytes"],
               " Omitted:", row["omitted_bytes"])
         print("Requested:", row["requested_bytes"], " Implicit:", row["implicit_bytes"],
