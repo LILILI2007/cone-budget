@@ -284,3 +284,29 @@ class Outside(unittest.TestCase):
             info.return_value.st_mode = cb.stat.S_IFLNK
             with self.assertRaisesRegex(ValueError, "parent"):
                 cb.disk_size(self.repo, "link/file", {})
+
+    def test_untracked(self):
+        (self.repo / ".gitignore").write_bytes(b"*\n!*/\n!visible.dat\n")
+        self.git("add", "-f", ".gitignore")
+        self.git("sparse-checkout", "set", "--cone", "--sparse-index", "keep")
+        (self.repo / "keep/local").write_bytes(b"inside")
+        (self.repo / "extra").mkdir(exist_ok=True)
+        (self.repo / "extra/b").write_bytes(b"tracked")
+        (self.repo / "extra/local").write_bytes(b"ignore")
+        (self.repo / "extra/visible.dat").write_bytes(b"data")
+        row = cb.outside_current(self.repo, largest=1, limit=9, untracked=True)
+        self.assertEqual(row, dict(outside_bytes=10, outside_count=2, limit=9,
+                                   ignored_count=1, ignored_bytes=6, nonignored_count=1,
+                                   nonignored_bytes=4, over_limit=True,
+                                   largest_outside=[dict(path="extra/local", bytes=6, ignored=True)]))
+
+    def test_untracked_changed(self):
+        with patch.object(cb, "git", return_value=b"same\0"):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                cb.untracked_files(self.repo)
+
+    def test_untracked_missing(self):
+        self.git("sparse-checkout", "set", "--cone", "keep")
+        with patch.object(cb, "untracked_files", return_value={"extra/gone": True}):
+            with self.assertRaisesRegex(ValueError, "disappeared"):
+                cb.outside_current(self.repo, untracked=True)

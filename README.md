@@ -139,3 +139,27 @@ Review local changes before deciding what to keep. No files are cleaned
 and the index is not refreshed. Run on a stable worktree with UTF-8 paths
 and locally available trees. Linked parent directories are unsupported.
 Large sparse indexes may take time to enumerate.
+
+## Review local files outside the active rules
+
+Before considering a sparse cleanup, check for local files such as ignored
+settings, build outputs and uncommitted notes in excluded directories.
+
+```sh
+python cone_budget.py -C ../repo --outside-untracked --largest 0 --json
+python cone_budget.py -C ../repo --outside-untracked --limit 0
+```
+
+This separate inventory excludes tracked files. It groups the outside total
+by Git's standard excludes, including local and global rules. JSON adds
+`ignored_count`, `ignored_bytes`, `nonignored_count` and `nonignored_bytes`.
+Each largest path has an `ignored` boolean. The limit applies to both groups
+combined. Use `--largest 0` to omit filenames from successful reports.
+Error messages can still include paths.
+
+This scans untracked and ignored files, which can be expensive. Use a
+stable worktree. The two Git listings are separate snapshots. Nested
+repositories reported as excluded directory entries are unsupported.
+Selection is based on sparse patterns, and actual cleanup behavior can
+differ. Check Git's own `git sparse-checkout clean -n -v` preview where
+available and back up valuable data. Cone Budget never runs cleanup.

@@ -188,23 +188,41 @@ def disk_size(root, name, parents):
     return info.st_size
 
 
-def outside_current(repo, largest=10, limit=None):
+def untracked_files(root):
+    files = {}
+    for ignored in (False, True):
+        args = ["ls-files", "--others", "--exclude-standard", "-z"]
+        if ignored:
+            args.append("--ignored")
+        for raw in git(root, "-c", "advice.sparseIndexExpanded=false", *args).split(b"\0"):
+            if raw:
+                name = raw.decode()
+                if name in files:
+                    raise ValueError("Ignore rules changed during scan")
+                files[name] = ignored
+    return files
+
+
+def outside_current(repo, largest=10, limit=None, untracked=False):
     if largest < 0 or (limit is not None and limit < 0):
         raise ValueError("Supply nonnegative limits")
     root = Path(git(repo, "rev-parse", "--show-toplevel").removesuffix(b"\n").decode())
     if git(root, "config", "--bool", "--default", "false", "core.sparseCheckout").strip() != b"true":
-        raise ValueError("--outside-current requires active sparse checkout")
-    files = {}
-    raw = git(root, "-c", "advice.sparseIndexExpanded=false", "ls-files", "--stage", "-z")
-    for record in raw.split(b"\0"):
-        if not record:
-            continue
-        meta, path = record.split(b"\t", 1)
-        mode, _, stage = meta.split()
-        if stage != b"0":
-            raise ValueError("Resolve index conflicts before measuring")
-        if mode != b"160000":
-            files[path.decode()] = None
+        raise ValueError("Outside inventory requires active sparse checkout")
+    if untracked:
+        files = untracked_files(root)
+    else:
+        files = {}
+        raw = git(root, "-c", "advice.sparseIndexExpanded=false", "ls-files", "--stage", "-z")
+        for record in raw.split(b"\0"):
+            if not record:
+                continue
+            meta, path = record.split(b"\t", 1)
+            mode, _, stage = meta.split()
+            if stage != b"0":
+                raise ValueError("Resolve index conflicts before measuring")
+            if mode != b"160000":
+                files[path.decode()] = None
     selected = match(root, files)
     parents = {}
     rows = []
@@ -212,11 +230,22 @@ def outside_current(repo, largest=10, limit=None):
         if name not in selected:
             size = disk_size(root, name, parents)
             if size is not None:
-                rows.append(dict(path=name, bytes=size))
+                item = dict(path=name, bytes=size)
+                if untracked:
+                    item["ignored"] = files[name]
+                rows.append(item)
+            elif untracked:
+                raise ValueError("Path disappeared during scan: " + name)
     rows.sort(key=lambda item: (-item["bytes"], item["path"]))
     total = sum(item["bytes"] for item in rows)
-    return dict(outside_bytes=total, outside_count=len(rows), largest_outside=rows[:largest],
-                limit=limit, over_limit=limit is not None and total > limit)
+    result = dict(outside_bytes=total, outside_count=len(rows), largest_outside=rows[:largest],
+                  limit=limit, over_limit=limit is not None and total > limit)
+    if untracked:
+        for key, ignored in (("ignored", True), ("nonignored", False)):
+            group = [item["bytes"] for item in rows if item["ignored"] == ignored]
+            result[key + "_count"] = len(group)
+            result[key + "_bytes"] = sum(group)
+    return result
 
 
 def main():
@@ -233,15 +262,18 @@ def main():
                         help="include paths selected by the current cone rules and report growth")
     parser.add_argument("--max-added", type=int, metavar="BYTES",
                         help="with --add-to-current, exit 1 if growth exceeds this budget")
-    parser.add_argument("--outside-current", action="store_true",
-                        help="measure tracked files present outside the active sparse rules")
+    inventory = parser.add_mutually_exclusive_group()
+    inventory.add_argument("--outside-current", action="store_true",
+                           help="measure tracked files present outside the active sparse rules")
+    inventory.add_argument("--outside-untracked", action="store_true",
+                           help="measure ignored and other untracked files outside sparse rules")
     args = parser.parse_args()
     try:
-        if args.outside_current:
+        if args.outside_current or args.outside_untracked:
             if (args.directories or args.rev is not None or args.expand_lfs or
                     args.add_to_current or args.max_added is not None):
-                raise ValueError("--outside-current cannot be combined with projection options")
-            row = outside_current(args.C, args.largest, args.limit)
+                raise ValueError("Outside inventory cannot be combined with projection options")
+            row = outside_current(args.C, args.largest, args.limit, args.outside_untracked)
         else:
             rev = "HEAD" if args.rev is None else args.rev
             row = estimate(args.C, rev, args.directories, args.largest, args.limit,
@@ -251,10 +283,14 @@ def main():
         return 2
     if args.json:
         print(json.dumps(row, indent=2))
-    elif args.outside_current:
+    elif args.outside_current or args.outside_untracked:
         print("Outside sparse rules", row["outside_bytes"], "bytes in", row["outside_count"], "paths")
+        if args.outside_untracked:
+            for key in ("ignored", "nonignored"):
+                print(key, row[key + "_bytes"], "bytes in", row[key + "_count"], "paths")
         for item in row["largest_outside"]:
-            print(item["bytes"], ascii(item["path"]))
+            label = ("ignored " if item["ignored"] else "nonignored ") if args.outside_untracked else ""
+            print(item["bytes"], label + ascii(item["path"]))
         if args.limit is not None:
             print("Limit", args.limit, "exceeded" if row["over_limit"] else "met")
     else:
