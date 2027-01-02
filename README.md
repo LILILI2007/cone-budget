@@ -112,3 +112,30 @@ Check `current_bytes`, `added_bytes`, `added_blobs`, `added_gitlinks` and
 totals cover the union. Exit 1 if either `over_limit` or `over_added` is
 true. `--max-added` needs `--add-to-current`. This compares rule sets,
 ignoring actual filesystem contents and any paths kept by local changes.
+
+## Find tracked files outside the active rules
+
+A tool or a merge can put excluded files back on disk. Even a file identical
+to its committed version can take up space without appearing in Git status.
+Run this read-only check on a trusted sparse checkout.
+
+```sh
+python cone_budget.py -C ../repo --outside-current --largest 5
+python cone_budget.py -C ../repo --outside-current --limit 0 --json
+```
+
+This mode compares the current index with the active cone or non-cone
+rules, then checks excluded paths on disk. It reports the number present
+(`outside_count`), their logical byte total (`outside_bytes`) and the largest
+paths (`largest_outside`, descending size then path). Exit 1 means the total
+strictly exceeds the limit. Empty files count as paths even at a zero limit.
+Exit 2 means an error, including unresolved index conflicts, inactive sparse
+checkout or combining this mode with projection options.
+
+Sizes include local edits and use the filesystem's reported link size for
+leaf symlinks. Missing paths, untracked files, staged deletions and
+submodules are excluded. These bytes do not predict reclaimable space.
+Review local changes before deciding what to keep. No files are cleaned
+and the index is not refreshed. Run on a stable worktree with UTF-8 paths
+and locally available trees. Linked parent directories are unsupported.
+Large sparse indexes may take time to enumerate.

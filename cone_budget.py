@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -157,13 +158,74 @@ def estimate(repo, rev, directories, largest=10, limit=None, expand_lfs=False,
                 limit=limit, over_limit=exceeded)
 
 
+def disk_size(root, name, parents):
+    parts = name.split("/")
+    if any(part in ("", ".", "..") or
+           (os.name == "nt" and ("\\" in part or ":" in part or part.endswith((" ", "."))))
+           for part in parts):
+        raise ValueError("Unsafe or ambiguous index path")
+    path = root
+    for part in parts[:-1]:
+        path = path / part
+        if path not in parents:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                parents[path] = False
+            else:
+                if (not stat.S_ISDIR(info.st_mode) or
+                        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    raise ValueError("Expected ordinary parent directory: " + name)
+                parents[path] = True
+        if not parents[path]:
+            return None
+    try:
+        info = (path / parts[-1]).lstat()
+    except FileNotFoundError:
+        return None
+    if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+        raise ValueError("Unexpected file type: " + name)
+    return info.st_size
+
+
+def outside_current(repo, largest=10, limit=None):
+    if largest < 0 or (limit is not None and limit < 0):
+        raise ValueError("Supply nonnegative limits")
+    root = Path(git(repo, "rev-parse", "--show-toplevel").removesuffix(b"\n").decode())
+    if git(root, "config", "--bool", "--default", "false", "core.sparseCheckout").strip() != b"true":
+        raise ValueError("--outside-current requires active sparse checkout")
+    files = {}
+    raw = git(root, "-c", "advice.sparseIndexExpanded=false", "ls-files", "--stage", "-z")
+    for record in raw.split(b"\0"):
+        if not record:
+            continue
+        meta, path = record.split(b"\t", 1)
+        mode, _, stage = meta.split()
+        if stage != b"0":
+            raise ValueError("Resolve index conflicts before measuring")
+        if mode != b"160000":
+            files[path.decode()] = None
+    selected = match(root, files)
+    parents = {}
+    rows = []
+    for name in files:
+        if name not in selected:
+            size = disk_size(root, name, parents)
+            if size is not None:
+                rows.append(dict(path=name, bytes=size))
+    rows.sort(key=lambda item: (-item["bytes"], item["path"]))
+    total = sum(item["bytes"] for item in rows)
+    return dict(outside_bytes=total, outside_count=len(rows), largest_outside=rows[:largest],
+                limit=limit, over_limit=limit is not None and total > limit)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directories", nargs="+", help="literal directory relative to the Git tree root")
+    parser.add_argument("directories", nargs="*", help="literal directory relative to the Git tree root")
     parser.add_argument("-C", default=".", help="directory inside the repository")
-    parser.add_argument("--rev", default="HEAD", help="commit or tree (default HEAD)")
+    parser.add_argument("--rev", help="commit or tree (default HEAD)")
     parser.add_argument("--limit", type=int, metavar="BYTES", help="exit 1 if selection exceeds this size")
-    parser.add_argument("--largest", type=int, default=10, metavar="N", help="show N largest implicit paths")
+    parser.add_argument("--largest", type=int, default=10, metavar="N", help="show N largest paths per list")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--expand-lfs", action="store_true",
                         help="budget using declared LFS payload sizes (requires git-lfs)")
@@ -171,15 +233,30 @@ def main():
                         help="include paths selected by the current cone rules and report growth")
     parser.add_argument("--max-added", type=int, metavar="BYTES",
                         help="with --add-to-current, exit 1 if growth exceeds this budget")
+    parser.add_argument("--outside-current", action="store_true",
+                        help="measure tracked files present outside the active sparse rules")
     args = parser.parse_args()
     try:
-        row = estimate(args.C, args.rev, args.directories, args.largest, args.limit, args.expand_lfs,
-                       args.add_to_current, args.max_added)
+        if args.outside_current:
+            if (args.directories or args.rev is not None or args.expand_lfs or
+                    args.add_to_current or args.max_added is not None):
+                raise ValueError("--outside-current cannot be combined with projection options")
+            row = outside_current(args.C, args.largest, args.limit)
+        else:
+            rev = "HEAD" if args.rev is None else args.rev
+            row = estimate(args.C, rev, args.directories, args.largest, args.limit,
+                           args.expand_lfs, args.add_to_current, args.max_added)
     except (ValueError, OSError, OverflowError) as exc:
         print(ascii(str(exc)), file=sys.stderr)
         return 2
     if args.json:
         print(json.dumps(row, indent=2))
+    elif args.outside_current:
+        print("Outside sparse rules", row["outside_bytes"], "bytes in", row["outside_count"], "paths")
+        for item in row["largest_outside"]:
+            print(item["bytes"], ascii(item["path"]))
+        if args.limit is not None:
+            print("Limit", args.limit, "exceeded" if row["over_limit"] else "met")
     else:
         if args.expand_lfs:
             print("LFS projection. Selected before expansion:", row["selected_pointer_mode_bytes"])

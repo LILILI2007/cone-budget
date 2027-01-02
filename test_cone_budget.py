@@ -223,3 +223,64 @@ class Growth(unittest.TestCase):
             r = self.plan({"a", "b"}, expand_lfs=True)
             self.assertEqual(r["added_bytes"], 500)
             self.assertEqual(r["selected_bytes"], 516)
+
+
+class Outside(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name)
+        self.git("init", "-q", "--template=")
+        for name in ["keep/a", "extra/b", "extra/c", "missing/d"]:
+            path = self.repo / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"same")
+        self.git("add", "-f", ".")
+        self.git("-c", "user.name=test", "-c", "user.email=t@example.invalid",
+                 "commit", "--no-gpg-sign", "-qm", "fixture")
+
+    def git(self, *args, data=None):
+        return subprocess.run(["git", "-C", self.repo, *args], input=data,
+                              capture_output=True, check=True).stdout
+
+    def test_sparse_index(self):
+        self.git("sparse-checkout", "set", "--cone", "--sparse-index", "keep")
+        extra = self.repo / "extra"
+        extra.mkdir(exist_ok=True)
+        (extra / "b").write_bytes(b"same")
+        (extra / "c").write_bytes(b"modified")
+        (extra / "other").write_bytes(b"untracked")
+        index = self.repo / ".git/index"
+        before = index.read_bytes()
+        row = cb.outside_current(self.repo / "keep", largest=1, limit=12)
+        self.assertEqual(index.read_bytes(), before)
+        self.assertEqual(row, dict(outside_count=2, outside_bytes=12,
+                                   largest_outside=[dict(path="extra/c", bytes=8)],
+                                   limit=12, over_limit=False))
+
+    def test_patterns(self):
+        self.git("sparse-checkout", "set", "--no-cone", "/keep/", "/extra/b")
+        (self.repo / "extra/c").write_bytes(b"")
+        row = cb.outside_current(self.repo, largest=0, limit=0)
+        self.assertEqual(row["outside_count"], 1)
+        self.assertEqual(row["largest_outside"], [])
+        self.assertFalse(row["over_limit"])
+
+    def test_conflict(self):
+        self.git("sparse-checkout", "set", "--cone", "keep")
+        oid = self.git("rev-parse", "HEAD:keep/a").strip()
+        self.git("update-index", "--index-info",
+                 data=b"0 " + b"0"*len(oid) + b"\tkeep/a\n100644 " + oid + b" 2\tkeep/a\n")
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            cb.outside_current(self.repo)
+
+    def test_invalid(self):
+        with self.assertRaisesRegex(ValueError, "active sparse"):
+            cb.outside_current(self.repo)
+        for path in ["../a", "/a", "keep/a/child"]:
+            with self.assertRaises(ValueError):
+                cb.disk_size(self.repo, path, {})
+        with patch.object(Path, "lstat") as info:
+            info.return_value.st_mode = cb.stat.S_IFLNK
+            with self.assertRaisesRegex(ValueError, "parent"):
+                cb.disk_size(self.repo, "link/file", {})
